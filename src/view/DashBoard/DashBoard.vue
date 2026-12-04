@@ -699,7 +699,10 @@ const cargarRolesDisponibles = () => {
       const rolesActivos = roles.filter((r) => r.esActivo !== false)
       rolesDisponibles.value = rolesActivos.map((r) => r.nombreRol)
 
-      if (rolesSeleccionados.value.length === 0 && rolesDisponibles.value.length > 0) {
+      // Los roles seleccionados hasta aquí son los de ejemplo (placeholder) de
+      // más arriba; ninguno existe en datos reales, así que siempre hay que
+      // reemplazarlos por roles reales en cuanto llegan (no solo si quedó vacío).
+      if (rolesDisponibles.value.length > 0) {
         rolesSeleccionados.value = rolesDisponibles.value.slice(
           0,
           Math.min(3, rolesDisponibles.value.length),
