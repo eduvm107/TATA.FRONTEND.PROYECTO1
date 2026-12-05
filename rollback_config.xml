@@ -1,0 +1,306 @@
+<?xml version="1.1" encoding="UTF-8"?>
+<flow-definition plugin="workflow-job@1624.ve973eb_34e031">
+  <actions>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobAction plugin="pipeline-model-definition@2.2293.v6e7193cec599"/>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction plugin="pipeline-model-definition@2.2293.v6e7193cec599">
+      <jobProperties/>
+      <triggers/>
+      <parameters>
+        <string>COMPONENTE</string>
+        <string>VERSION</string>
+      </parameters>
+      <options/>
+    </org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
+  </actions>
+  <description></description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.ChoiceParameterDefinition>
+          <name>COMPONENTE</name>
+          <description>Que componente restaurar</description>
+          <choices>
+            <string>backend</string>
+            <string>frontend</string>
+          </choices>
+        </hudson.model.ChoiceParameterDefinition>
+        <hudson.model.StringParameterDefinition>
+          <name>VERSION</name>
+          <description>&quot;previous&quot; o un tag exacto en formato vYYYYMMDDTHHMM-sha7 (tag en ECR para backend, carpeta en releases/ para frontend)</description>
+          <defaultValue>previous</defaultValue>
+          <trim>false</trim>
+        </hudson.model.StringParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition" plugin="workflow-cps@4403.4405.va_b_cdb_b_d0b_89f">
+    <script>// Job de Jenkins aparte (Pipeline simple, NO multibranch): &quot;rollback&quot;.
+// No esta atado a ningun repo ni se dispara por webhook; se corre a mano,
+// eligiendo el componente y la version a restaurar.
+//
+// Configuracion en Jenkins (una vez que Jenkins este arriba):
+//   New Item -&gt; Pipeline -&gt; nombre &quot;rollback&quot; -&gt; Pipeline script from SCM
+//   (o pegar este archivo directo en la caja de script) -&gt; This project is parameterized
+//   (los parametros ya quedan definidos abajo, Jenkins los detecta en el primer run).
+//
+// backend:  VERSION = &quot;previous&quot; (revision de task definition inmediatamente anterior)
+//           o un tag de ECR concreto (ej. v20261128T1520-abc1234).
+// frontend: VERSION = &quot;previous&quot; (carpeta releases/ inmediatamente anterior)
+//           o el nombre exacto de la carpeta versionada en S3 (mismo formato de tag).
+//
+// El tag incluye la hora (vYYYYMMDDTHHMM-sha), no solo la fecha: con dos
+// despliegues el mismo dia, el orden de &quot;previous&quot; no puede depender del sha
+// (no tiene orden cronologico).
+//
+// IMPORTANTE: el rollback de backend NUNCA mueve el tag &quot;:latest&quot; en ECR (eso
+// afectaria a cualquier otro despliegue que lo use). En vez de eso, apunta el
+// servicio de ECS a una revision de task definition EXISTENTE (la que el
+// Jenkinsfile del backend ya registro en su momento para ese build).
+
+pipeline {
+  agent any
+
+  parameters {
+    choice(name: &apos;COMPONENTE&apos;, choices: [&apos;backend&apos;, &apos;frontend&apos;], description: &apos;Que componente restaurar&apos;)
+    string(name: &apos;VERSION&apos;, defaultValue: &apos;previous&apos;, description: &apos;&quot;previous&quot; o un tag exacto en formato vYYYYMMDDTHHMM-sha7 (tag en ECR para backend, carpeta en releases/ para frontend)&apos;)
+  }
+
+  options {
+    timestamps()
+  }
+
+  environment {
+    AWS_REGION        = &apos;us-east-2&apos;
+    ECR_BACKEND       = &apos;sli-backend&apos;
+    ECS_CLUSTER       = &apos;sli-cluster&apos;
+    ECS_SERVICE       = &apos;sli-app&apos;
+    ECS_TASKDEF_FAMILY = &apos;sli-app&apos;
+    FRONTEND_BUCKET   = &apos;sli-frontend-520526794384&apos;
+  }
+
+  stages {
+    stage(&apos;Validar parametros&apos;) {
+      steps {
+        script {
+          def v = params.VERSION?.trim()
+          if (!v) {
+            error(&quot;VERSION es obligatorio (\&quot;previous\&quot; o un tag/carpeta exacto)&quot;)
+          }
+          if (v != &apos;previous&apos; &amp;&amp; !(v =~ /^v[0-9]{8}T[0-9]{4}-[0-9a-f]{7,}$/)) {
+            error(&quot;VERSION invalido: &apos;${v}&apos;. Debe ser \&quot;previous\&quot; o cumplir ^v[0-9]{8}T[0-9]{4}-[0-9a-f]{7,}\$&quot;)
+          }
+          // Se pasa por variable de entorno (no interpolado en los sh de abajo)
+          // para no meter texto de un parametro de build directo en un shell.
+          env.VERSION = v
+          env.COMPONENTE = params.COMPONENTE
+        }
+      }
+    }
+
+    stage(&apos;Ultimas 10 etiquetas en ECR (backend)&apos;) {
+      when { expression { params.COMPONENTE == &apos;backend&apos; } }
+      steps {
+        sh &apos;&apos;&apos;
+          aws ecr describe-images --repository-name &quot;$ECR_BACKEND&quot; --region &quot;$AWS_REGION&quot; \
+            --query &quot;reverse(sort_by(imageDetails,&amp;imagePushedAt))[:10].{tags:imageTags,pushed:imagePushedAt}&quot; \
+            --output table
+        &apos;&apos;&apos;
+      }
+    }
+
+    stage(&apos;Rollback backend (ECS: nueva revision de task definition)&apos;) {
+      when { expression { params.COMPONENTE == &apos;backend&apos; } }
+      steps {
+        sh &apos;&apos;&apos;
+          set -euo pipefail
+
+          if [ &quot;$VERSION&quot; = &quot;previous&quot; ]; then
+            # La revision registrada justo antes de la mas reciente (ver nota en el header).
+            TD_ARN=$(aws ecs list-task-definitions --family-prefix &quot;$ECS_TASKDEF_FAMILY&quot; \
+              --status ACTIVE --sort DESC --region &quot;$AWS_REGION&quot; \
+              --query &quot;taskDefinitionArns[1]&quot; --output text)
+            if [ -z &quot;$TD_ARN&quot; ] || [ &quot;$TD_ARN&quot; = &quot;None&quot; ]; then
+              echo &quot;No hay una revision anterior registrada para $ECS_TASKDEF_FAMILY&quot;; exit 1
+            fi
+          else
+            # Busca, entre las revisiones activas recientes, la que tiene el tag pedido
+            # en el contenedor &quot;api&quot; (el Jenkinsfile del backend registra una revision
+            # nueva por cada build en master, asi que deberia existir).
+            TD_ARN=&quot;&quot;
+            for ARN in $(aws ecs list-task-definitions --family-prefix &quot;$ECS_TASKDEF_FAMILY&quot; \
+                --status ACTIVE --sort DESC --max-items 30 --region &quot;$AWS_REGION&quot; \
+                --query &quot;taskDefinitionArns[]&quot; --output text); do
+              IMG=$(aws ecs describe-task-definition --task-definition &quot;$ARN&quot; --region &quot;$AWS_REGION&quot; \
+                --query &quot;taskDefinition.containerDefinitions[?name==&apos;api&apos;].image | [0]&quot; --output text)
+              if echo &quot;$IMG&quot; | grep -q &quot;:$VERSION\$&quot;; then
+                TD_ARN=&quot;$ARN&quot;
+                break
+              fi
+            done
+
+            # Las revisiones de task definition se dan de baja (INACTIVE) cada vez que
+            # red/ se destruye, pero las imagenes en ECR sobreviven (viven en bootstrap/).
+            # Si no quedo ninguna revision ACTIVE con ese tag pero la imagen SI existe en
+            # ECR, se clona la revision actual del servicio cambiando solo la imagen del
+            # contenedor &quot;api&quot; a ese tag, en vez de fallar.
+            if [ -z &quot;$TD_ARN&quot; ]; then
+              IMG_EXISTS=$(aws ecr describe-images --repository-name &quot;$ECR_BACKEND&quot; --region &quot;$AWS_REGION&quot; \
+                --image-ids imageTag=&quot;$VERSION&quot; --query &quot;imageDetails[0].imageTags&quot; --output text 2&gt;/dev/null || echo &quot;&quot;)
+              if [ -z &quot;$IMG_EXISTS&quot; ] || [ &quot;$IMG_EXISTS&quot; = &quot;None&quot; ]; then
+                echo &quot;No hay ninguna revision de $ECS_TASKDEF_FAMILY con el tag $VERSION, ni existe esa imagen en ECR&quot;
+                echo &quot;(revisa la tabla de arriba con las ultimas 10 etiquetas en ECR)&quot;
+                exit 1
+              fi
+
+              echo &quot;No quedo ninguna revision ACTIVE con el tag $VERSION (red/ se destruyo y recreo); clonando la revision actual con la imagen de ese tag...&quot;
+              ECR_URI=$(aws ecr describe-repositories --repository-names &quot;$ECR_BACKEND&quot; --region &quot;$AWS_REGION&quot; \
+                --query &quot;repositories[0].repositoryUri&quot; --output text)
+              CURRENT_TD=$(aws ecs describe-services --cluster &quot;$ECS_CLUSTER&quot; --services &quot;$ECS_SERVICE&quot; \
+                --region &quot;$AWS_REGION&quot; --query &quot;services[0].taskDefinition&quot; --output text)
+              aws ecs describe-task-definition --task-definition &quot;$CURRENT_TD&quot; --region &quot;$AWS_REGION&quot; \
+                --query &quot;taskDefinition&quot; &gt; taskdef.json
+
+              jq --arg IMG &quot;$ECR_URI:$VERSION&quot; --arg VER &quot;$VERSION&quot; \
+                &apos;.containerDefinitions = (.containerDefinitions | map(
+                   if .name == &quot;api&quot; then
+                     .image = $IMG
+                     | .environment = ((.environment // []) | map(select(.name != &quot;APP_VERSION&quot;)) + [{&quot;name&quot;: &quot;APP_VERSION&quot;, &quot;value&quot;: $VER}])
+                   else . end))
+                 | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)&apos; \
+                taskdef.json &gt; taskdef-new.json
+
+              TD_ARN=$(aws ecs register-task-definition --region &quot;$AWS_REGION&quot; \
+                --cli-input-json file://taskdef-new.json \
+                --query &quot;taskDefinition.taskDefinitionArn&quot; --output text)
+            fi
+          fi
+
+          echo &quot;Restaurando $ECS_SERVICE a: $TD_ARN&quot;
+          aws ecs update-service --cluster &quot;$ECS_CLUSTER&quot; --service &quot;$ECS_SERVICE&quot; \
+            --task-definition &quot;$TD_ARN&quot; --force-new-deployment --region &quot;$AWS_REGION&quot;
+          aws ecs wait services-stable --cluster &quot;$ECS_CLUSTER&quot; --services &quot;$ECS_SERVICE&quot; \
+            --region &quot;$AWS_REGION&quot;
+
+          # Punto en el dashboard sli-observabilidad (panel &quot;Versiones desplegadas&quot;).
+          # Se lee el tag de la imagen YA corriendo (no &quot;$VERSION&quot;: con
+          # VERSION=previous no se conoce el tag resuelto hasta este punto).
+          RESOLVED_IMG=$(aws ecs describe-task-definition --task-definition &quot;$TD_ARN&quot; --region &quot;$AWS_REGION&quot; \
+            --query &quot;taskDefinition.containerDefinitions[?name==&apos;api&apos;].image | [0]&quot; --output text)
+          RESOLVED_VERSION=$(echo &quot;$RESOLVED_IMG&quot; | sed &apos;s#.*:##&apos;)
+          aws cloudwatch put-metric-data --region &quot;$AWS_REGION&quot; --namespace SLI/Deploy \
+            --metric-name Deploy --dimensions Componente=backend,Version=&quot;$RESOLVED_VERSION&quot; --value 1
+        &apos;&apos;&apos;
+      }
+    }
+
+    stage(&apos;Rollback frontend (S3 + CloudFront)&apos;) {
+      when { expression { params.COMPONENTE == &apos;frontend&apos; } }
+      steps {
+        sh &apos;&apos;&apos;
+          set -euo pipefail
+
+          if [ &quot;$VERSION&quot; = &quot;previous&quot; ]; then
+            TARGET=$(aws s3 ls &quot;s3://$FRONTEND_BUCKET/releases/&quot; --region &quot;$AWS_REGION&quot; \
+              | awk &quot;{print \\$2}&quot; | sed &quot;s#/\\$##&quot; | sort | tail -n 2 | head -n 1)
+            if [ -z &quot;$TARGET&quot; ]; then
+              echo &quot;No hay una version anterior en releases/ para restaurar&quot;; exit 1
+            fi
+          else
+            TARGET=&quot;$VERSION&quot;
+          fi
+
+          aws s3 ls &quot;s3://$FRONTEND_BUCKET/releases/$TARGET/&quot; --region &quot;$AWS_REGION&quot; &gt;/dev/null \
+            || { echo &quot;No existe releases/$TARGET/ en el bucket&quot;; exit 1; }
+
+          echo &quot;Restaurando frontend a: releases/$TARGET/&quot;
+
+          # IMPORTANTE: se baja la version objetivo a un directorio LOCAL antes de
+          # tocar el bucket. No se puede hacer &quot;aws s3 sync releases/$TARGET/ -&gt;
+          # raiz&quot; directo con --delete --exclude &quot;releases/*&quot;: el --exclude
+          # tambien excluye al propio origen (sus keys reales empiezan con
+          # &quot;releases/...&quot;), deja la lista de copia vacia y --delete borra TODO
+          # en la raiz (asi se cayo el sitio probando este job). Con un origen
+          # LOCAL (igual que el deploy real del Jenkinsfile del frontend, que
+          # sincroniza desde dist/spa/) el --exclude solo aplica al destino, que
+          # es lo que se queria.
+          rm -rf rollback-site
+          mkdir -p rollback-site
+          aws s3 sync &quot;s3://$FRONTEND_BUCKET/releases/$TARGET/&quot; ./rollback-site/ --region &quot;$AWS_REGION&quot;
+
+          FILE_COUNT=$(find rollback-site -type f | wc -l)
+          if [ &quot;$FILE_COUNT&quot; -eq 0 ] || [ ! -f rollback-site/index.html ]; then
+            echo &quot;La descarga de releases/$TARGET/ esta vacia o sin index.html (archivos descargados: $FILE_COUNT); no se toca el bucket&quot;
+            rm -rf rollback-site
+            exit 1
+          fi
+          echo &quot;Descargados $FILE_COUNT archivos de releases/$TARGET/ (incluye index.html)&quot;
+
+          aws s3 sync ./rollback-site/ &quot;s3://$FRONTEND_BUCKET/&quot; \
+            --delete --exclude &quot;releases/*&quot; --region &quot;$AWS_REGION&quot;
+          rm -rf rollback-site
+
+          DIST_ID=$(aws cloudfront list-distributions --region &quot;$AWS_REGION&quot; \
+            --query &quot;DistributionList.Items[?Origins.Items[0].DomainName==&apos;$FRONTEND_BUCKET.s3.$AWS_REGION.amazonaws.com&apos;].Id&quot; \
+            --output text)
+          aws cloudfront create-invalidation --distribution-id &quot;$DIST_ID&quot; --paths &quot;/*&quot; --region &quot;$AWS_REGION&quot;
+
+          # Punto en el dashboard sli-observabilidad (panel &quot;Versiones desplegadas&quot;)
+          aws cloudwatch put-metric-data --region &quot;$AWS_REGION&quot; --namespace SLI/Deploy \
+            --metric-name Deploy --dimensions Componente=frontend,Version=&quot;$TARGET&quot; --value 1
+        &apos;&apos;&apos;
+      }
+    }
+
+    stage(&apos;Verificar&apos;) {
+      steps {
+        sh &apos;&apos;&apos;
+          set -euo pipefail
+
+          if [ &quot;$COMPONENTE&quot; = &quot;backend&quot; ]; then
+            RUNNING_TD=$(aws ecs describe-services --cluster &quot;$ECS_CLUSTER&quot; --services &quot;$ECS_SERVICE&quot; \
+              --region &quot;$AWS_REGION&quot; --query &quot;services[0].taskDefinition&quot; --output text)
+            RUNNING_IMG=$(aws ecs describe-task-definition --task-definition &quot;$RUNNING_TD&quot; --region &quot;$AWS_REGION&quot; \
+              --query &quot;taskDefinition.containerDefinitions[?name==&apos;api&apos;].image | [0]&quot; --output text)
+            echo &quot;Task definition activa: $RUNNING_TD&quot;
+            echo &quot;Imagen del contenedor api: $RUNNING_IMG&quot;
+
+            API_URL=$(aws ssm get-parameter --name /sli/api-url --region &quot;$AWS_REGION&quot; \
+              --query Parameter.Value --output text)
+            HTTP_CODE=$(curl -s -o /dev/null -w &quot;%{http_code}&quot; &quot;$API_URL/health&quot;)
+            echo &quot;GET $API_URL/health -&gt; $HTTP_CODE&quot;
+            if [ &quot;$HTTP_CODE&quot; != &quot;200&quot; ]; then
+              echo &quot;El rollback dejo el servicio sin responder 200 en /health&quot;
+              exit 1
+            fi
+          else
+            FRONT_DOMAIN=$(aws cloudfront list-distributions --region &quot;$AWS_REGION&quot; \
+              --query &quot;DistributionList.Items[?Origins.Items[0].DomainName==&apos;$FRONTEND_BUCKET.s3.$AWS_REGION.amazonaws.com&apos;].DomainName | [0]&quot; \
+              --output text)
+            FRONT_URL=&quot;https://$FRONT_DOMAIN&quot;
+            HTTP_CODE=$(curl -s -o cf-body.html -w &quot;%{http_code}&quot; &quot;$FRONT_URL&quot;)
+            echo &quot;GET $FRONT_URL -&gt; $HTTP_CODE&quot;
+            if [ &quot;$HTTP_CODE&quot; != &quot;200&quot; ]; then
+              echo &quot;CloudFront no responde 200 despues del rollback de frontend&quot;
+              cat cf-body.html; rm -f cf-body.html
+              exit 1
+            fi
+            if ! grep -q &apos;&lt;title&gt;Sistema SLA TCS&lt;/title&gt;&apos; cf-body.html || ! grep -q &apos;id=q-app&apos; cf-body.html; then
+              echo &quot;El HTML de CloudFront no tiene el contenido esperado (titulo o punto de montaje de la app) despues del rollback&quot;
+              cat cf-body.html; rm -f cf-body.html
+              exit 1
+            fi
+            rm -f cf-body.html
+            echo &quot;Frontend OK: CloudFront 200 y HTML con el contenido esperado&quot;
+          fi
+        &apos;&apos;&apos;
+      }
+    }
+  }
+}
+</script>
+    <sandbox>true</sandbox>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>
