@@ -189,6 +189,17 @@
               currentMonthLabel
             }}</span>
           </div>
+          <q-chip
+            v-if="appVersion !== 'dev'"
+            dense
+            square
+            color="grey-3"
+            text-color="grey-8"
+            class="text-caption version-chip"
+          >
+            <q-icon name="rocket_launch" size="14px" class="q-mr-xs" />
+            {{ appVersion }}
+          </q-chip>
 
           <!-- Usuario -->
           <q-btn flat dense no-caps class="user-btn">
@@ -279,6 +290,7 @@ export default {
       drawerOpen: true,
       drawerMini: false,
       hoverExpanded: false,
+      appVersion: process.env.APP_VERSION || 'dev',
     }
   },
 
